@@ -23,6 +23,11 @@
 #include <zmk/keymap.h>
 #include <zmk/virtual_key_position.h>
 
+#if IS_ENABLED(CONFIG_ZEN_RUNTIME_COMBO)
+#include <errno.h>
+#include <string.h>
+#endif
+
 LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 
 #if DT_HAS_COMPAT_STATUS_OKAY(DT_DRV_COMPAT)
@@ -43,7 +48,16 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define COMBOS_KEYS_BYTE_ARRAY(node_id)                                                            \
     uint8_t _CONCAT(combo_prop_, node_id)[DT_PROP_LEN(node_id, key_positions)];
 
-#define MAX_COMBO_KEYS sizeof(union {DT_INST_FOREACH_CHILD(0, COMBOS_KEYS_BYTE_ARRAY)})
+#define DT_MAX_COMBO_KEYS sizeof(union {DT_INST_FOREACH_CHILD(0, COMBOS_KEYS_BYTE_ARRAY)})
+
+#if IS_ENABLED(CONFIG_ZEN_RUNTIME_COMBO)
+/* ZEN: an editable slot may hold more keys than any devicetree combo declares,
+ * so everything sized by this has to take the larger of the two. Without it a
+ * keymap whose only combo is a 2-key one can never hold a 3-key one. */
+#define MAX_COMBO_KEYS MAX(DT_MAX_COMBO_KEYS, CONFIG_ZEN_RUNTIME_COMBO_MAX_KEYS)
+#else
+#define MAX_COMBO_KEYS DT_MAX_COMBO_KEYS
+#endif
 
 struct combo_cfg {
     int32_t key_positions[MAX_COMBO_KEYS];
@@ -97,12 +111,32 @@ struct active_combo {
 // Doing so allows our bitmasks to be "shorted key positions list first" when searching for matches.
 // `20` is chosen as a reasonable limit, since the theoretical maximum number of keys you might
 // reasonably press simultaneously with 10 fingers is 20 keys, two keys per finger.
+#define COMBO_ONE(n) +1
+
+#define DT_COMBO_CHILDREN_COUNT (0 DT_INST_FOREACH_CHILD(0, COMBO_ONE))
+
+#if IS_ENABLED(CONFIG_ZEN_RUNTIME_COMBO)
+
+/* ZEN: the devicetree combos stay the read-only source of truth. The array the
+ * matcher walks is a working copy, rebuilt from them plus the editable slots on
+ * every change. See zen_runtime_combo_rebuild(). */
+static const struct combo_cfg combos_dt[] = {
+    LISTIFY(20, COMBO_CONFIGS_WITH_MATCHING_POSITIONS_LEN, (), 0)};
+
+#define COMBO_CHILDREN_COUNT (DT_COMBO_CHILDREN_COUNT + CONFIG_ZEN_RUNTIME_COMBO_SLOTS)
+
+static struct combo_cfg combos[COMBO_CHILDREN_COUNT];
+/* Authoritative contents of the editable slots; combos[] is only derived. */
+static struct combo_cfg zen_slots[CONFIG_ZEN_RUNTIME_COMBO_SLOTS];
+
+#else
+
 static const struct combo_cfg combos[] = {
     LISTIFY(20, COMBO_CONFIGS_WITH_MATCHING_POSITIONS_LEN, (), 0)};
 
-#define COMBO_ONE(n) +1
+#define COMBO_CHILDREN_COUNT DT_COMBO_CHILDREN_COUNT
 
-#define COMBO_CHILDREN_COUNT (0 DT_INST_FOREACH_CHILD(0, COMBO_ONE))
+#endif
 
 // We need at least 4 bytes to avoid alignment issues
 #define BYTES_FOR_COMBOS_MASK DIV_ROUND_UP(COMBO_CHILDREN_COUNT, 32)
@@ -520,16 +554,158 @@ ZMK_LISTENER(combo, behavior_combo_listener);
 ZMK_SUBSCRIPTION(combo, zmk_position_state_changed);
 ZMK_SUBSCRIPTION(combo, zmk_keycode_state_changed);
 
+#if IS_ENABLED(CONFIG_ZEN_RUNTIME_COMBO)
+
+/* Rebuild the working array from the devicetree combos plus whatever the
+ * editable slots hold.
+ *
+ * Two invariants the matcher relies on, and that this has to preserve:
+ *   - combos[] is ordered shortest key-positions list first. position_state_down
+ *     takes the LOWEST candidate index that is completely pressed, so the order
+ *     is what makes a 2-key combo win over a 3-key one that contains it.
+ *   - combo_lookup maps a key position to combo indices, so it has to be rebuilt
+ *     whenever an index moves.
+ *
+ * Indices move here and active_combo.combo_idx holds one, so this refuses to
+ * run while anything is mid-press rather than renumbering under the matcher.
+ */
+static int zen_runtime_combo_rebuild(void) {
+    if (pressed_keys_count > 0 || active_combo_count > 0) {
+        return -EBUSY;
+    }
+
+    size_t n = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(combos_dt); i++) {
+        combos[n++] = combos_dt[i];
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(zen_slots); i++) {
+        if (zen_slots[i].key_position_len > 0) {
+            combos[n++] = zen_slots[i];
+        }
+    }
+    for (size_t i = n; i < ARRAY_SIZE(combos); i++) {
+        memset(&combos[i], 0, sizeof(combos[i]));
+    }
+
+    /* Insertion sort: a couple of dozen entries at most, and stable, so the
+     * devicetree combos keep their relative order among equal lengths. */
+    for (size_t i = 1; i < n; i++) {
+        struct combo_cfg key = combos[i];
+        size_t j = i;
+        while (j > 0 && combos[j - 1].key_position_len > key.key_position_len) {
+            combos[j] = combos[j - 1];
+            j--;
+        }
+        combos[j] = key;
+    }
+
+    memset(combo_lookup, 0, sizeof(combo_lookup));
+    for (size_t i = 0; i < n; i++) {
+        initialize_combo(i);
+    }
+
+    LOG_DBG("zen: combo table rebuilt, %u entries", (unsigned)n);
+    return 0;
+}
+
+int zen_runtime_combo_slot_count(void) { return ARRAY_SIZE(zen_slots); }
+
+int zen_runtime_combo_max_keys(void) { return MAX_COMBO_KEYS; }
+
+/* len == 0 clears the slot. Returns -EBUSY if keys are down; nothing changes. */
+int zen_runtime_combo_set(size_t slot, const int32_t *positions, size_t len,
+                          uint32_t layer_mask, int32_t timeout_ms,
+                          const struct zmk_behavior_binding *binding) {
+    if (slot >= ARRAY_SIZE(zen_slots) || len > MAX_COMBO_KEYS) {
+        return -EINVAL;
+    }
+    if (len == 1) {
+        /* A one-key combo would fire on every press of that key. */
+        return -EINVAL;
+    }
+    if (len > 0 && (positions == NULL || binding == NULL || timeout_ms <= 0)) {
+        return -EINVAL;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (positions[i] < 0 || positions[i] >= ZMK_KEYMAP_LEN) {
+            return -EINVAL;
+        }
+        for (size_t j = 0; j < i; j++) {
+            if (positions[j] == positions[i]) {
+                return -EINVAL;
+            }
+        }
+    }
+
+    struct combo_cfg previous = zen_slots[slot];
+    struct combo_cfg next = {0};
+    if (len > 0) {
+        for (size_t i = 0; i < len; i++) {
+            next.key_positions[i] = positions[i];
+        }
+        next.key_position_len = len;
+        next.timeout_ms = timeout_ms;
+        next.layer_mask = layer_mask;
+        next.behavior = *binding;
+    }
+
+    zen_slots[slot] = next;
+    int rc = zen_runtime_combo_rebuild();
+    if (rc < 0) {
+        zen_slots[slot] = previous;
+    }
+    return rc;
+}
+
+/* Reads a slot back. Needed by anything that has to persist what the slots
+ * hold -- the bridge only ever writes them, so without this the saved copy
+ * would have to be kept in a second place and could drift. */
+int zen_runtime_combo_get(size_t slot, int32_t *positions, size_t *len, uint32_t *layer_mask,
+                          int32_t *timeout_ms, struct zmk_behavior_binding *binding) {
+    if (slot >= ARRAY_SIZE(zen_slots)) {
+        return -EINVAL;
+    }
+
+    const struct combo_cfg *cfg = &zen_slots[slot];
+    size_t count = cfg->key_position_len;
+
+    if (len) {
+        *len = count;
+    }
+    if (positions) {
+        for (size_t i = 0; i < count; i++) {
+            positions[i] = cfg->key_positions[i];
+        }
+    }
+    if (layer_mask) {
+        *layer_mask = cfg->layer_mask;
+    }
+    if (timeout_ms) {
+        *timeout_ms = cfg->timeout_ms;
+    }
+    if (binding) {
+        *binding = cfg->behavior;
+    }
+    return 0;
+}
+
+#endif /* CONFIG_ZEN_RUNTIME_COMBO */
+
 static int combo_init(void) {
     for (size_t i = 0; i < CONFIG_ZMK_COMBO_MAX_PRESSED_COMBOS; i++) {
         active_combos[i].combo_idx = UINT16_MAX;
     }
 
     k_work_init_delayable(&timeout_task, combo_timeout_handler);
+#if IS_ENABLED(CONFIG_ZEN_RUNTIME_COMBO)
+    /* combos[] is derived and starts empty, so it has to be built before use. */
+    zen_runtime_combo_rebuild();
+#else
     LOG_WRN("Have %d combos!", ARRAY_SIZE(combos));
     for (int i = 0; i < ARRAY_SIZE(combos); i++) {
         initialize_combo(i);
     }
+#endif
     return 0;
 }
 
